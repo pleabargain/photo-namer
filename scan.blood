@@ -1,0 +1,257 @@
+namespace photo_namer
+
+/// One photo or video found under `source`, saved in scan.json.
+@derive(std.Json)
+pub struct Item {
+    pub rel: str
+    pub size: u64
+    pub modified: str
+    pub video: bool
+    pub taken: str
+    pub town: str
+    pub town_km: str
+    pub same_as: str
+}
+
+/// How many ExifTools run at once.
+const READERS: u64 = 6
+
+/// The kind of a file by its extension: `.Some(true)` for a video, `.Some(false)` for a photo.
+pub fn media_kind(name: str) -> Option<bool> {
+    let ext = extension(name)
+    let photos: Vec<str> = [".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".gif", ".bmp", ".dib", ".tif", ".tiff", ".psd", ".webp", ".heic", ".heif"]
+    let videos: Vec<str> = [".mp4", ".mov", ".avi", ".mpg", ".mpeg", ".m4v", ".mkv", ".wmv", ".3gp", ".mts", ".m2ts"]
+    if photos.contains(ext) { .Some(false) } else if videos.contains(ext) { .Some(true) } else { .None }
+}
+
+pub struct Found { pub items: Vec<Item>, pub skipped: Vec<str> }
+
+/// Lists every file under `root`. Links are skipped, never followed.
+pub fn walk(root: str) -> Found needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = Found { items: [], skipped: [] }
+    let folders: Vec<str> = [""]
+    let next: u64 = 0
+    while next < folders.len() {
+        let folder = folders[next].clone()
+        next += 1
+        let full = if folder.is_empty() { root.clone() } else { "$root/$folder" }
+        for e in std.sys.Fs.list(full)? {
+            let rel = if folder.is_empty() { e.name.clone() } else { "$folder/${e.name}" }
+            match e.kind {
+                .Dir => folders.push(rel),
+                .File => {
+                    // `._name` files are macOS leftovers, not pictures.
+                    let kind: Option<bool> = if e.name.starts_with("._") { .None } else { media_kind(e.name) }
+                    if kind is .Some(video) {
+                        let st = std.sys.Fs.stat("$root/$rel")?
+                        let modified = std.time.format_rfc3339(st.modified)
+                        found.items.push(Item { rel, size: st.len, modified, video, taken: "", town: "", town_km: "", same_as: "" })
+                    } else { found.skipped.push(rel) }
+                },
+                _ => found.skipped.push(rel),
+            }
+        }
+    }
+    found
+}
+
+fn text_at(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => match x.as_str_view() { .Some(s) => s.to_owned(), .None => x.encode() },
+        .None => "",
+    }
+}
+
+fn item_key(i: Item) -> str { "${i.size}|${i.modified}|${i.rel}" }
+
+/// Adds the date taken and nearest town that ExifTool reads from each file. Finished files are saved
+/// in metadata.jsonl, so an interrupted scan carries on from there.
+pub fn read_metadata(c: Config, mut items: Vec<Item>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Problem } {
+    let saved = "${c.work}/metadata.jsonl"
+    let done = Map.new<str, Item>()
+    if std.sys.Fs.exists(saved)? {
+        let text = std.sys.Fs.read_text(saved) catch { std.Malformed { .. } => fail Problem { message: "metadata.jsonl is damaged; move it away and run `scan` again" }, _ => ? }
+        for line in text.lines() {
+            if (try std.json.decode<Item>(line)) is .Ok(i) { done.insert(item_key(i), i.clone()) }
+        }
+    }
+    let where_is = Map.new<str, u64>()
+    let todo: Vec<u64> = []
+    for i in 0..items.len() {
+        where_is.insert("${c.source}/${items[i].rel}", i)
+        if done.lookup(item_key(items[i])) is .Some(old) { items[i] = old.clone() } else { todo.push(i) }
+    }
+    if todo.len() < items.len() { std.sys.Stdio.eprintln("  ${items.len() - todo.len()} files were read earlier") }
+    let start: u64 = 0
+    while start < todo.len() {
+        check_space(c)?
+        let end = std.num.min(start + READERS * 50, todo.len())
+        // Synced drives answer slowly, so several ExifTools wait at the same time.
+        let cmds: Vec<std.sys.Command> = []
+        let from = start
+        while from < end {
+            let to = std.num.min(from + 50, end)
+            let args = "-charset\nfilename=utf8\n-json\n-fast\n-api\ngeolocation\n-api\nQuickTimeUTC\n-DateTimeOriginal\n-EXIF:CreateDate\n-QuickTime:CreateDate\n-QuickTime:MediaCreateDate\n-GeolocationCity\n-GeolocationDistance#\n-GPSLatitude#\n-GPSLongitude#\n"
+            for t in from..to { args.push("${c.source}/${items[todo[t]].rel}\n") }
+            let list_file = "${c.work}/exiftool-files-${cmds.len()}.txt"
+            std.sys.write_text(list_file, args)?
+            let cmd = std.sys.command(c.exiftool)
+            cmd.args = ["-@", list_file]
+            cmds.push(cmd)
+            from = to
+        }
+        for out in std.sys.run_batch(cmds, READERS)? {
+            // ExifTool exits 1 when any single file is damaged, so its JSON decides, not its status.
+            let doc = std.json.Value.parse(out.stdout) catch {
+                std.json.Bad { .. } => fail Problem { message: "ExifTool gave no readable answer: ${out.stderr.trim()}" }
+            }
+            for n in 0..doc.len() {
+                if doc.at_view(n) is .Some(one) {
+                    if where_is.lookup(text_at(one, "SourceFile")) is .Some(i) {
+                        for key in ["DateTimeOriginal", "CreateDate", "MediaCreateDate"] {
+                            if items[i].taken.is_empty() {
+                                let when = text_at(one, key)
+                                if !when.starts_with("0000") { items[i].taken = when }
+                            }
+                        }
+                        // Zero coordinates mean the camera had no signal.
+                        let zero = text_at(one, "GPSLatitude") == "0" && text_at(one, "GPSLongitude") == "0"
+                        if !zero {
+                            items[i].town = text_at(one, "GeolocationCity")
+                            items[i].town_km = text_at(one, "GeolocationDistance")
+                        }
+                    }
+                }
+            }
+        }
+        let lines = ""
+        for t in start..end { lines.push(std.json.encode(items[todo[t]])); lines.push("\n") }
+        append(saved, lines)?
+        std.sys.Stdio.eprintln("  read dates and places: $end of ${todo.len()}")
+        start = end
+    }
+}
+
+pub fn append(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+/// One finished comparison, saved in compared.jsonl.
+@derive(std.Json)
+struct Compared { a: str, b: str, same: bool }
+
+/// Marks byte-identical files. The copy whose folders say most about date and place is kept.
+pub fn mark_duplicates(c: Config, mut items: Vec<Item>, places: [Place], this_year: u64) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Problem } {
+    let root = c.source.clone()
+    let saved = "${c.work}/compared.jsonl"
+    let done = Map.new<str, bool>()
+    if std.sys.Fs.exists(saved)? {
+        let text = std.sys.Fs.read_text(saved) catch { std.Malformed { .. } => "", _ => ? }
+        for line in text.lines() {
+            if (try std.json.decode<Compared>(line)) is .Ok(x) { done.insert("${x.a}\n${x.b}", x.same) }
+        }
+    }
+    let unreadable: u64 = 0
+    let compared: u64 = 0
+    let bytes: u64 = 0
+    let by_size = Map.new<u64, Vec<u64>>()
+    for i in 0..items.len() {
+        let group = by_size.lookup(items[i].size) ?? []
+        group.push(i)
+        by_size.insert(items[i].size, group)
+    }
+    let count: u64 = 0
+    for size in by_size.keys() {
+        let group = by_size.lookup(size) ?? []
+        if group.len() < 2 || size == 0 { continue }
+        let sets: Vec<Vec<u64>> = []
+        for i in group {
+            let home = sets.len()
+            for s in 0..sets.len() {
+                if home != sets.len() { continue }
+                let a = item_key(items[i])
+                let b = item_key(items[sets[s][0]])
+                let same = match done.lookup("$a\n$b") {
+                    .Some(known) => known,
+                    .None => {
+                        let answer: Option<bool> = try same_bytes("$root/${items[i].rel}", "$root/${items[sets[s][0]].rel}")
+                        match answer {
+                            .Some(x) => append(saved, "${std.json.encode(Compared { a: a.clone(), b: b.clone(), same: x })}\n")?,
+                            // An unreadable file is treated as unique, so it is never dropped as a copy.
+                            .None => {
+                                unreadable += 1
+                                if unreadable > 20 { fail Problem { message: "over 20 files can't be read; is the source disk online? Run `scan` again to carry on" } }
+                            },
+                        }
+                        compared += 1
+                        bytes += size
+                        if compared % 1000 == 0 { std.sys.Stdio.eprintln("  compared $compared pairs") }
+                        if bytes > 2000000000 { check_space(c)?; bytes = 0 }
+                        answer ?? false
+                    },
+                }
+                if same { home = s }
+            }
+            if home == sets.len() { sets.push([i]) } else { sets[home].push(i) }
+        }
+        for set in sets {
+            let best = set[0]
+            let best_score = clue_score(items[best].rel, places, this_year)
+            for i in set {
+                let score = clue_score(items[i].rel, places, this_year)
+                if score > best_score { best = i; best_score = score }
+            }
+            for i in set {
+                if i != best { items[i].same_as = items[best].rel.clone(); count += 1 }
+            }
+        }
+    }
+    if unreadable > 0 { std.sys.Stdio.eprintln("  $unreadable comparisons failed; those files count as different") }
+    count
+}
+
+fn clue_score(rel: str, places: [Place], this_year: u64) -> u64 {
+    let score: u64 = 0
+    if day_from_path(rel, this_year) is .Some(_) { score += 1 }
+    if !place_from_path(rel, places).is_empty() { score += 1 }
+    score
+}
+
+/// Suggests places.tsv lines for folder words that are also towns of 100,000 people or countries.
+/// Every line starts with `#`, so none is used until a person removes it.
+pub fn suggest_places(geo: str, items: [Item]) -> str {
+    let known = Map.new<str, (str, u64)>()
+    for line in geo.lines() {
+        let cells = line.split(",")
+        if cells.len() < 10 { continue }
+        let people = std.num.parse_u64(cells[7]) ?? 0
+        let country = cells[4].clone()
+        known.insert(words_of(country), ("$country\tcountry", std.u64.MAX))
+        if people < 100000 { continue }
+        let key = words_of(cells[0])
+        let known_people = match known.lookup(key) { .Some(k) => k.1, .None => 0 }
+        if people > known_people { known.insert(key, ("${cells[0]}\t$country", people)) }
+    }
+    let seen = Set.new<str>()
+    let out = "# Folder words and the place each one means, separated by a tab.\n# Remove the # in front of a line to use it. Add your own lines freely.\n"
+    for item in items {
+        let parts = item.rel.split("/")
+        for p in 0..parts.len() - 1 {
+            if !seen.insert("/${parts[p]}") { continue }
+            let words = words_of(parts[p]).trim().split(" ")
+            for a in 0..words.len() {
+                let key = " "
+                for b in a..std.num.min(a + 3, words.len()) {
+                    key.push(words[b])
+                    key.push(" ")
+                    if known.lookup(key) is .Some(k) {
+                        if seen.insert(key.clone()) { out.push("#${key.trim()}\t${k.0}\n") }
+                    }
+                }
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,20 @@
+namespace photo_namer
+
+test "review.csv survives a round trip" {
+    let r = Row { file: "a, \"b\"/é.jpg", new_folder: "", new_name: "x.jpg", date_source: "", place_source: "", description: "two\nlines", same_as: "", flags: "", modified: "" }
+    let text = write_rows([r])?
+    let back = read_rows(std.bytes.of_str(text))?
+    assert back.len() == 1
+    assert back[0].file == "a, \"b\"/é.jpg"
+    assert back[0].description == "two\nlines"
+    let broken: Option<Vec<Row>> = try read_rows(std.bytes.of_str("file;new_name\n"))
+    assert broken is .None
+}
+
+test "a cut-off journal line is ignored" {
+    provide { std.sys.MemFs } {
+        record("j", Entry { op: "copy", state: "done", from: "a", to: "b" })?
+        std.sys.write_text("j", "${std.sys.Fs.read_text("j")?}{\"op\":\"co")?
+        assert read_journal("j")?.len() == 1
+    }
+}

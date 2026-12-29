@@ -1,0 +1,106 @@
+namespace photo_namer
+
+fn row(file: str, new_name: str, same_as: str) -> Row {
+    Row { file: file.clone(), new_folder: folder_of(file), new_name: new_name.clone(), date_source: "", place_source: "", description: "", same_as: same_as.clone(), flags: "", modified: "" }
+}
+
+fn refused(rows: [Row]) -> bool { (try check_rows(rows)).is_err() }
+
+fn setup(root: str) -> Config needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Problem } {
+    for d in ["src/a", "src/b", "work"] { std.sys.Fs.make_dir_all("$root/$d")? }
+    std.sys.write_text("$root/src/a/1.jpg", "one")?
+    std.sys.write_text("$root/src/b/2.jpg", "two")?
+    std.sys.write_text("$root/src/b/copy of 1.jpg", "one")?
+    let rows = [row("a/1.jpg", "undated_Paris~_été.jpg", ""), row("b/2.jpg", "two.jpg", ""), row("b/copy of 1.jpg", "", "a/1.jpg")]
+    std.sys.write_text("$root/work/review.csv", write_rows(rows)?)?
+    parse_config("source='$root/src'\noutput='$root/out'\nretired='$root/away'\nwork='$root/work'\n")?
+}
+
+test "names from cameras, GPS and folders" {
+    let taken = Set.new<str>()
+    let places = parse_places("grand canyon\tGrand Canyon")
+    let i = Item { rel: "p/12Jun3_GrandCanyon/1.JPG", size: 1, modified: "", video: false, taken: "", town: "", town_km: "", same_as: "" }
+    assert propose(i, "desert rocks", places, "p", 2026, mut taken).new_name == "2003-06-12~_Grand-Canyon~_desert-rocks.jpg"
+    assert propose(i, "desert rocks", places, "p", 2026, mut taken).new_name == "2003-06-12~_Grand-Canyon~_desert-rocks_002.jpg"
+    i.taken = "2001:12:14 10:00:00"
+    i.town = "Kyiv"
+    i.town_km = "3.2"
+    let r = propose(i, "grass land", places, "p", 2026, mut taken)
+    assert r.new_name == "2001-12-14_Kyiv_grass-land.jpg"
+    assert r.flags.contains("differs from folder date 2003-06-12")
+    let reset = Item { taken: "1998:01:01 00:00:00", ..i.clone() }
+    assert propose(reset, "sea", places, "p", 2026, mut taken).new_name == "2003-06-12~_Kyiv_sea.jpg"
+    reset.rel = "spain/1.jpg"
+    assert propose(reset, "sea", places, "p", 2026, mut taken).new_name == "1998-01-01~_Kyiv_sea.jpg"
+    i.town_km = "900"
+    assert propose(i, "sea", places, "p", 2026, mut taken).new_name == "2001-12-14_Grand-Canyon~_sea.jpg"
+}
+
+test "bad review lines are refused" {
+    assert !refused([row("a/1.jpg", "x.jpg", ""), row("b/1.jpg", "x.jpg", "")])
+    assert refused([row("a/1.jpg", "x.jpg", ""), row("a/2.jpg", "X.jpg", "")])
+    assert refused([row("a/1.jpg", "../x.jpg", "")])
+    assert refused([row("a/1.jpg", "x.png", "")])
+    assert refused([row("../1.jpg", "x.jpg", "")])
+    assert refused([row("a\\..\\..\\1.jpg", "x.jpg", "")])
+    assert refused([row("C:/1.jpg", "x.jpg", "")])
+}
+
+test "copy, retire and undo keep every original" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("photo-namer")?
+        defer std.r#test.TempDir.close(move t)?
+        let root = tidy(t.path())
+        let c = setup(root)?
+        assert apply(c)? == 0
+        assert apply(c)? == 0
+        assert std.sys.Fs.read_text("$root/out/a/undated_Paris~_été.jpg")? == "one"
+        assert verify(c)? == 0
+        assert retire(c, false)? == 0
+        assert std.sys.Fs.exists("$root/src/a/1.jpg")?
+        assert retire(c, true)? == 0
+        assert !std.sys.Fs.exists("$root/src/a/1.jpg")?
+        assert std.sys.Fs.read_text("$root/away/b/copy of 1.jpg")? == "one"
+        assert undo(c)? == 0
+        assert std.sys.Fs.read_text("$root/src/a/1.jpg")? == "one"
+        assert std.sys.Fs.read_text("$root/src/b/copy of 1.jpg")? == "one"
+        assert verify(c)? == 0
+        // A second round works too.
+        assert retire(c, true)? == 0
+        assert undo(c)? == 0
+        assert std.sys.Fs.exists("$root/src/b/2.jpg")?
+    }
+}
+
+test "a damaged copy keeps its original in place" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("photo-namer")?
+        defer std.r#test.TempDir.close(move t)?
+        let root = tidy(t.path())
+        let c = setup(root)?
+        assert apply(c)? == 0
+        std.sys.write_text("$root/out/a/undated_Paris~_été.jpg", "onX")?
+        assert verify(c)? == 1
+        assert retire(c, true)? == 1
+        assert std.sys.Fs.exists("$root/src/a/1.jpg")?
+        assert std.sys.Fs.exists("$root/src/b/copy of 1.jpg")?
+        assert !std.sys.Fs.exists("$root/src/b/2.jpg")?
+    }
+}
+
+test "an interrupted copy resumes and a taken name is not replaced" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("photo-namer")?
+        defer std.r#test.TempDir.close(move t)?
+        let root = tidy(t.path())
+        let c = setup(root)?
+        std.sys.Fs.make_dir_all("$root/out/b")?
+        std.sys.Fs.make_dir_all("$root/out/a")?
+        std.sys.write_text("$root/out/b/two.jpg", "someone else's file")?
+        std.sys.write_text("$root/out/a/undated_Paris~_été.jpg", "one")?
+        assert apply(c)? == 1
+        assert std.sys.Fs.read_text("$root/out/b/two.jpg")? == "someone else's file"
+        assert retire(c, true)? == 1
+        assert std.sys.Fs.exists("$root/src/b/2.jpg")?
+    }
+}

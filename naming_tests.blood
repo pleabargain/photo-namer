@@ -1,0 +1,47 @@
+namespace photo_namer
+
+test "slugs" {
+    assert slug("Grand Canyon", 6) == "Grand-Canyon"
+    assert slug("  green, grassy   field!! at dusk", 4) == "green-grassy-field-at"
+    assert slug("Saint-Rémy l'été", 6) == "Saint-Remy-lete"
+    assert slug("Київ", 6) == ""
+    assert slug("../../etc", 4) == "etc"
+}
+
+test "long labels lose their small words" {
+    assert short_label("man in front of window") == "man-front-window"
+    assert short_label("People at ice cream shop") == "people-ice-cream-shop"
+    assert short_label("boats on river") == "boats-on-river"
+    assert short_label("") == ""
+}
+
+test "file names" {
+    assert stem(Parts { date: "2018-05-02", date_sure: true, place: "Kyiv", place_sure: true, description: "grass land", old_words: "" }) == "2018-05-02_Kyiv_grass-land"
+    assert stem(Parts { date: "2003-06-12", date_sure: false, place: "Grand Canyon", place_sure: false, description: "Desert rocks", old_words: "signs-of-spring" }) == "2003-06-12~_Grand-Canyon~_desert-rocks_signs-of-spring"
+    assert stem(Parts { date: "", date_sure: false, place: "", place_sure: false, description: "", old_words: "" }) == "undated_unknown-place_undescribed"
+    assert extension("DSC1.JPG") == ".jpg"
+    assert extension("README") == ""
+}
+
+test "clashing names are numbered" {
+    let taken = Set.new<str>()
+    assert unique_name(mut taken, "a", "x", ".jpg") == "x.jpg"
+    assert unique_name(mut taken, "a", "X", ".jpg") == "X_002.jpg"
+    assert unique_name(mut taken, "b", "x", ".jpg") == "x.jpg"
+}
+
+test "unsafe names are refused" {
+    for s in ["", "a/b.jpg", "a\\b.jpg", "..", ".hidden", "con.jpg", "a:b.jpg", "x.", "what?.jpg"] { assert !safe_name(s) }
+    assert safe_name("2003-06-12~_Grand-Canyon~_desert-rocks.jpg")
+}
+
+test "real words in old names are kept" {
+    assert old_words("signs_of_spring.jpg", "Vienna") == "signs-of-spring"
+    assert old_words("garden_party_15Nov612.jpeg", "Chicago") == "garden-party"
+    assert old_words("ADMIRING CATHEDRAL.jpg", "Paris") == "admiring-cathedral"
+    assert old_words("Harbour Walk 14july6ME 074 7-14-2006 10-45-29 AM.jpg", "Maine") == "harbour-walk"
+    assert old_words("7museumpsn00012.jpg", "") == "museum"
+    assert old_words("tn_fountainpsn00012_jpg.gif", "Paris") == "fountain"
+    assert old_words("12Jun3GrandCanyon82.jpg", "Grand Canyon") == ""
+    for s in ["psn00012.jpg", "DSC00016.JPG", "DSCN0123.MOV", "100-0123_IMG.JPG", "mov00012.mpg", "SANY0012.MP4"] { assert old_words(s, "") == "" }
+}

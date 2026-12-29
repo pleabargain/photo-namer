@@ -1,0 +1,86 @@
+namespace photo_namer
+
+const PROMPT: str = "Describe the main subject and setting of this photo as a short label of 2 to 4 plain English words, such as 'desert rocks', 'birthday cake table' or 'people on beach'. It may show three moments of one video side by side. Do not name any person, city or country."
+
+/// A saved answer in captions.jsonl, so an interrupted run never repeats work.
+@derive(std.Json)
+pub struct Caption { pub key: str, pub text: str }
+
+pub fn read_captions(path: str) -> Map<str, str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out = Map.new<str, str>()
+    if !std.sys.Fs.exists(path)? { return out }
+    for line in std.sys.Fs.read_text(path)?.lines() {
+        if (try std.json.decode<Caption>(line)) is .Ok(c) { out.insert(c.key.clone(), c.text.clone()) }
+    }
+    out
+}
+
+pub fn save_caption(path: str, c: Caption) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "${std.json.encode(c)}\n")?
+}
+
+fn run(program: str, args: Vec<str>, seconds: u64) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = seconds * 1000000000
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return .None
+    }
+    .Some(out.stdout.clone())
+}
+
+/// Makes one small JPEG: the photo, or three moments of a video side by side. One joined picture
+/// takes the model a third of the time that three separate ones do.
+fn preview(c: Config, item: Item) -> Option<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let source = "${c.source}/${item.rel}"
+    let times: Vec<str> = [""]
+    if item.video {
+        let args: Vec<str> = ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", source.clone()]
+        let length = std.num.parse_f64((run(c.ffprobe, args, 60) ?? "").trim()) ?? 0.0
+        if length > 1.0 { times = ["${length * 0.1}", "${length * 0.5}", "${length * 0.9}"] }
+    }
+    let out: Vec<str> = []
+    for i in 0..times.len() {
+        let target = "${c.work}/preview-$i.jpg"
+        if std.sys.Fs.exists(target)? { std.sys.Fs.remove_tree(target)? }
+        let args: Vec<str> = ["-v", "error", "-nostdin", "-y"]
+        if !times[i].is_empty() { args.push("-ss"); args.push(times[i].clone()) }
+        for a in ["-i", source.clone(), "-frames:v", "1", "-vf", "scale='min(512,iw)':'min(512,ih)':force_original_aspect_ratio=decrease", "-q:v", "3", target.clone()] {
+            args.push(a.clone())
+        }
+        let _ = run(c.ffmpeg, args, 120)
+        if std.sys.Fs.exists(target)? { out.push(target) }
+    }
+    if out.len() == 0 { return .None }
+    if out.len() == 1 { return .Some(out[0].clone()) }
+    let joined = "${c.work}/preview-joined.jpg"
+    if std.sys.Fs.exists(joined)? { std.sys.Fs.remove_tree(joined)? }
+    let args: Vec<str> = ["-v", "error", "-nostdin", "-y"]
+    for p in out { args.push("-i"); args.push(p.clone()) }
+    for a in ["-filter_complex", "hstack=inputs=${out.len()}", "-q:v", "3", joined.clone()] { args.push(a.clone()) }
+    let _ = run(c.ffmpeg, args, 60)
+    .Some(if std.sys.Fs.exists(joined)? { joined } else { out[0].clone() })
+}
+
+/// The label in Ollama's answer, or `""`.
+pub fn label_in(answer: str) -> str {
+    let doc = std.json.Value.parse(answer) catch { std.json.Bad { .. } => return "" }
+    let .Some(message) = doc.get_view("message") else { return "" }
+    let inner = std.json.Value.parse(text_at(message, "content")) catch { std.json.Bad { .. } => return "" }
+    text_at(inner, "label").trim()
+}
+
+/// Asks the local model for a label. Answers `""` when the file can't be read or described.
+pub fn describe(c: Config, item: Item) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let .Some(picture) = preview(c, item)? else { return "" }
+    let image = std.enc.base64_str(std.sys.Fs.read(picture)?, .Standard)
+    let schema = r#"{"type":"object","properties":{"label":{"type":"string"}},"required":["label"]}"#
+    let options = r#"{"temperature":0,"num_predict":60,"num_ctx":4096}"#
+    let body = "{\"model\":${std.json.encode(c.model)},\"stream\":false,\"think\":false,\"keep_alive\":\"10m\",\"format\":$schema,\"options\":$options,\"messages\":[{\"role\":\"user\",\"content\":${std.json.encode(PROMPT)},\"images\":[\"$image\"]}]}"
+    let request = "${c.work}/request.json"
+    std.sys.write_text(request, body)?
+    let args: Vec<str> = ["-sS", "--fail", "--max-time", "120", "-H", "Content-Type: application/json", "--data-binary", "@$request", "${c.ollama_url}/api/chat"]
+    label_in(run("curl", args, 130) ?? "")
+}

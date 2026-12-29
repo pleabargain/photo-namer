@@ -1,0 +1,76 @@
+namespace photo_namer
+
+/// One line of places.tsv: a folder word and the place it means.
+pub struct Place { pub words: str, pub name: str }
+
+/// Lower-case words separated by single spaces, with a space at each end. Splits at capitals and
+/// digits, so `12Jun3_GrandCanyon` becomes ` jun grand canyon `.
+pub fn words_of(name: str) -> str {
+    let out = " "
+    let prev_lower = false
+    for c in name.chars() {
+        let upper = c >= 'A' && c <= 'Z'
+        let lower = c >= 'a' && c <= 'z'
+        if !upper && !lower && c < 128 {
+            if !out.ends_with(" ") { out.push(" ") }
+        } else {
+            if upper && prev_lower && !out.ends_with(" ") { out.push(" ") }
+            out.push(std.text.ascii_lower_str(std.text.from_scalar(c)))
+        }
+        prev_lower = lower
+    }
+    if !out.ends_with(" ") { out.push(" ") }
+    out
+}
+
+/// Reads places.tsv. Lines starting with `#` are suggestions that nobody has accepted.
+pub fn parse_places(text: str) -> Vec<Place> {
+    let out: Vec<Place> = []
+    for line in text.lines() {
+        if line.starts_with("#") { continue }
+        let cells = line.split("\t")
+        if cells.len() < 2 { continue }
+        let words = words_of(cells[0])
+        let name = cells[1].trim()
+        if words.len() > 1 && !name.is_empty() { out.push(Place { words, name }) }
+    }
+    out
+}
+
+/// The place in one name; the longest matching entry wins.
+pub fn place_in(name: str, places: [Place]) -> str {
+    let words = words_of(name)
+    let best = ""
+    let best_len: u64 = 0
+    for p in places {
+        if p.words.len() > best_len && words.contains(p.words) {
+            best = p.name.clone()
+            best_len = p.words.len()
+        }
+    }
+    best
+}
+
+/// `["c.jpg", "b", "a"]` for `a/b/c.jpg`: the nearest clue comes first.
+pub fn nearest_first(rel: str) -> Vec<str> {
+    let parts = rel.split("/")
+    let out: Vec<str> = []
+    for i in 0..parts.len() { out.push(parts[parts.len() - 1 - i].clone()) }
+    out
+}
+
+pub fn place_from_path(rel: str, places: [Place]) -> str {
+    for part in nearest_first(rel) {
+        let found = place_in(part, places)
+        if !found.is_empty() { return found }
+    }
+    ""
+}
+
+pub fn day_from_path(rel: str, this_year: u64) -> Option<Day> {
+    for part in nearest_first(rel) {
+        let found = from_name(part, this_year)
+        if found is .Some(_) { return found }
+    }
+    .None
+}

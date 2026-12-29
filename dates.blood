@@ -1,0 +1,252 @@
+namespace photo_namer
+
+/// A calendar date. `month` and `day` are 0 when they are not known.
+@derive(Copy, Eq, Show)
+pub struct Day { pub year: u64, pub month: u64 = 0, pub day: u64 = 0 }
+
+pub fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+pub fn is_lower(b: u8) -> bool { b >= 'a' && b <= 'z' }
+
+/// A date found in a name: the text from `from` to `to`. `stray` is a letter written inside the date,
+/// such as the first A of `14AMAY01`.
+@derive(Copy)
+struct Spotted { day: Day, from: u64, to: u64, stray: Option<u64> = .None }
+
+fn pad2(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `2003-06-12`, `2003-06` or `2003`, depending on what is known.
+pub fn Day.iso(d: Day) -> str {
+    if d.month == 0 { return "${d.year}" }
+    let ym = "${d.year}-${pad2(d.month)}"
+    if d.day == 0 { ym } else { "$ym-${pad2(d.day)}" }
+}
+
+/// Whether two dates disagree: by over a month when both are full dates, else by over a year.
+pub fn far_apart(a: Day, b: Day) -> bool {
+    if a.day != 0 && b.day != 0 {
+        let p = (a.year * 12 + a.month) * 31 + a.day
+        let q = (b.year * 12 + b.month) * 31 + b.day
+        return if p > q { p - q > 31 } else { q - p > 31 }
+    }
+    let x = a.year * 12 + a.month
+    let y = b.year * 12 + b.month
+    if a.month == 0 || b.month == 0 {
+        return if a.year > b.year { a.year - b.year > 1 } else { b.year - a.year > 1 }
+    }
+    if x > y { x - y > 12 } else { y - x > 12 }
+}
+
+fn days_in(year: u64, month: u64) -> u64 {
+    match month {
+        2 => if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Checks a full date; digital photos start in the 1990s, so older years are refused.
+pub fn valid_day(year: u64, month: u64, day: u64, this_year: u64) -> Option<Day> {
+    if year < 1990 || year > this_year || month < 1 || month > 12 { return .None }
+    if day < 1 || day > days_in(year, month) { return .None }
+    .Some(Day { year, month, day })
+}
+
+/// How many digits start at `at`.
+fn run_len(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && is_digit(s.byte(i)) { i += 1 }
+    i - at
+}
+
+fn number(s: str, at: u64, len: u64) -> u64 {
+    let n: u64 = 0
+    for i in at..at + len { n = n * 10 + (s.byte(i) - '0').to_u64() }
+    n
+}
+
+/// Reads `YYYY:MM:DD ...` as ExifTool prints it.
+pub fn from_metadata(s: str, this_year: u64) -> Option<Day> {
+    if s.len() < 10 || run_len(s, 0) != 4 || run_len(s, 5) != 2 || run_len(s, 8) != 2 { return .None }
+    valid_day(number(s, 0, 4), number(s, 5, 2), number(s, 8, 2), this_year)
+}
+
+/// `4` is 2004, `99` is 1999, `05` is 2005 and `2015` is itself.
+fn full_year(n: u64, digits: u64, this_year: u64) -> Option<u64> {
+    let y = match digits {
+        1 => 2000 + n,
+        2 => if n >= 90 { 1900 + n } else { 2000 + n },
+        4 => n,
+        _ => 0,
+    }
+    if y >= 1990 && y <= this_year { .Some(y) } else { .None }
+}
+
+fn month_names() -> Vec<(str, u64)> {
+    [
+        ("january", 1), ("february", 2), ("march", 3), ("mars", 3), ("april", 4), ("aprl", 4), ("avril", 4), ("june", 6), ("july", 7),
+        ("august", 8), ("september", 9), ("sept", 9), ("october", 10), ("november", 11), ("december", 12),
+        ("jan", 1), ("feb", 2), ("mar", 3), ("apr", 4), ("may", 5), ("jun", 6), ("jul", 7),
+        ("aug", 8), ("sep", 9), ("oct", 10), ("nov", 11), ("dec", 12),
+    ]
+}
+
+/// `2014-08-16`, `2014_08_16` or `20140816`.
+fn find_iso(s: str, this_year: u64) -> Option<Spotted> {
+    let i: u64 = 0
+    while i < s.len() {
+        let n = run_len(s, i)
+        if n == 0 { i += 1; continue }
+        if n == 8 {
+            let d = valid_day(number(s, i, 4), number(s, i + 4, 2), number(s, i + 6, 2), this_year)
+            if d is .Some(day) { return .Some(Spotted { day, from: i, to: i + 8 }) }
+        }
+        if n == 4 && i + 10 <= s.len() && run_len(s, i + 5) == 2 && s.byte(i + 7) == s.byte(i + 4)
+            && is_sep(s.byte(i + 4)) && run_len(s, i + 8) == 2 {
+            let d = valid_day(number(s, i, 4), number(s, i + 5, 2), number(s, i + 8, 2), this_year)
+            if d is .Some(day) { return .Some(Spotted { day, from: i, to: i + 10 }) }
+        }
+        i += n
+    }
+    .None
+}
+
+fn is_sep(b: u8) -> bool { b == '-' || b == '_' || b == '.' || b == ' ' }
+
+/// `7-19-2006`. When day and month could be swapped, only the year is kept.
+fn find_numeric(s: str, this_year: u64) -> Option<Spotted> {
+    let i: u64 = 0
+    while i < s.len() {
+        let a = run_len(s, i)
+        if a == 0 { i += 1; continue }
+        let j = i + a
+        if a <= 2 && j < s.len() && (s.byte(j) == '-' || s.byte(j) == '.') {
+            let b = run_len(s, j + 1)
+            let k = j + 1 + b
+            if (b == 1 || b == 2) && k < s.len() && s.byte(k) == s.byte(j) && run_len(s, k + 1) == 4 {
+                let x = number(s, i, a)
+                let y = number(s, j + 1, b)
+                let year = number(s, k + 1, 4)
+                let to = k + 5
+                let d = if x > 12 { valid_day(year, y, x, this_year) } else { valid_day(year, x, y, this_year) }
+                if d is .Some(day) {
+                    let clear = x > 12 || y > 12 || x == y
+                    return .Some(Spotted { day: if clear { day } else { Day { year } }, from: i, to })
+                }
+            }
+        }
+        i = j
+    }
+    .None
+}
+
+/// `12Jun3`, `5apr98`, `14AMAY01` (a stray letter beside the month), `30 may 2006`.
+fn find_day_month(s: str, this_year: u64) -> Option<Spotted> {
+    let i: u64 = 0
+    while i < s.len() {
+        let n = run_len(s, i)
+        if n == 0 { i += 1; continue }
+        if n <= 2 {
+            let start = i + n
+            while start < s.len() && is_sep(s.byte(start)) { start += 1 }
+            let end = start
+            while end < s.len() && is_lower(s.byte(end)) { end += 1 }
+            let after = end
+            while after < s.len() && is_sep(s.byte(after)) { after += 1 }
+            let digits = run_len(s, after)
+            if end > start && digits > 0 {
+                let word = s[start..end]
+                for (name, month) in month_names() {
+                    if (word.ends_with(name) || word.starts_with(name)) && word.len() - name.len() <= 1 {
+                        if full_year(number(s, after, digits), digits, this_year) is .Some(year) {
+                            let d = valid_day(year, month, number(s, i, n), this_year)
+                            if d is .Some(day) {
+                                let stray: Option<u64> = if word.len() == name.len() { .None } else if word.ends_with(name) { .Some(start) } else { .Some(end - 1) }
+                                return .Some(Spotted { day, from: i, to: after + digits, stray })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += n
+    }
+    .None
+}
+
+/// `apr598`, `apr1897`, `oct2003`, and `August05` as a month. `SEP15` is skipped: 15 could be a day
+/// or a year. So is `15Nov612`, where the digits after the month are a year and a counter.
+fn find_month_day(s: str, this_year: u64) -> Option<Spotted> {
+    for (name, month) in month_names() {
+        let from: u64 = 0
+        while from < s.len() {
+            let at = s.find_from(name, from) catch { NotFound { .. } => s.len() }
+            if at >= s.len() { break }
+            let p = at + name.len()
+            if at > 0 && is_digit(s.byte(at - 1)) { from = p; continue }
+            let n = run_len(s, p)
+            if n == 2 && s.byte(p) == '0' {
+                if full_year(number(s, p, 2), 2, this_year) is .Some(year) { return .Some(Spotted { day: Day { year, month }, from: at, to: p + 2 }) }
+            }
+            if n == 4 {
+                let y = number(s, p, 4)
+                if y >= 1990 && y <= this_year { return .Some(Spotted { day: Day { year: y, month }, from: at, to: p + 4 }) }
+            }
+            if n == 3 || n == 4 {
+                if full_year(number(s, p + n - 2, 2), 2, this_year) is .Some(year) {
+                    let d = valid_day(year, month, number(s, p, n - 2), this_year)
+                    if d is .Some(day) { return .Some(Spotted { day, from: at, to: p + n }) }
+                }
+            }
+            from = p
+        }
+    }
+    .None
+}
+
+/// A date written in a file or folder name.
+pub fn from_name(name: str, this_year: u64) -> Option<Day> {
+    if spot(name, this_year) is .Some(x) { .Some(x.day) } else { .None }
+}
+
+/// The folder name with its date moved to the front in ISO form, so folders sort by date:
+/// `12Jun3_GrandCanyon` becomes `2003-06-12_GrandCanyon`. Undated names stay as they are.
+pub fn iso_folder(name: str, this_year: u64) -> str {
+    let .Some(x) = spot(name, this_year) else { return name.clone() }
+    let iso = x.day.iso()
+    // The day and month were unclear, so the old text stays readable.
+    if x.day.month == 0 { return "${iso}_$name" }
+    let rest: Vec<str> = []
+    let before = trim_seps(name[0..x.from].clone())
+    if !before.is_empty() { rest.push(before) }
+    if x.stray is .Some(at) { rest.push(name[at..at + 1].clone()) }
+    let after = trim_seps(name[x.to..name.len()].clone())
+    if !after.is_empty() { rest.push(after) }
+    if rest.len() == 0 { iso } else { "${iso}_${std.text.join(rest, "_")}" }
+}
+
+fn trim_seps(s: str) -> str {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && is_sep(s.byte(a)) { a += 1 }
+    while b > a && is_sep(s.byte(b - 1)) { b -= 1 }
+    s[a..b].clone()
+}
+
+fn spot(name: str, this_year: u64) -> Option<Spotted> {
+    let s = std.text.ascii_lower_str(name)
+    let iso = find_iso(s, this_year)
+    if iso is .Some(_) { return iso }
+    let numeric = find_numeric(s, this_year)
+    if numeric is .Some(_) { return numeric }
+    let day_first = find_day_month(s, this_year)
+    if day_first is .Some(_) { return day_first }
+    let month_first = find_month_day(s, this_year)
+    if month_first is .Some(_) { return month_first }
+    // A name that is nothing but six digits, such as `020917`, is read as YYMMDD.
+    if s.len() == 6 && run_len(s, 0) == 6 {
+        if full_year(number(s, 0, 2), 2, this_year) is .Some(year) {
+            if valid_day(year, number(s, 2, 2), number(s, 4, 2), this_year) is .Some(day) { return .Some(Spotted { day, from: 0, to: 6 }) }
+        }
+    }
+    .None
+}

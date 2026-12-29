@@ -1,0 +1,52 @@
+namespace photo_namer
+
+const CHUNK: u64 = 1048576
+
+/// Compares two files byte for byte.
+pub fn same_bytes(a: str, b: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fa: std.os.Fd = std.sys.Fs.open(a, .Read)?
+    defer std.sys.Fs.close_quiet(move fa)
+    let fb: std.os.Fd = std.sys.Fs.open(b, .Read)?
+    defer std.sys.Fs.close_quiet(move fb)
+    let size = std.sys.Fs.size(fa)?
+    if size != std.sys.Fs.size(fb)? { return false }
+    let x = std.bytes.Bytes.new()
+    let y = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < size {
+        x.clear()
+        y.clear()
+        let n = std.sys.Fs.read_at(fa, at, CHUNK, mut x)?
+        let m = std.sys.Fs.read_at(fb, at, CHUNK, mut y)?
+        if n != m || n == 0 { return false }
+        if x.view_of() != y.view_of() { return false }
+        at += n
+    }
+    true
+}
+
+@derive(Copy)
+pub enum Copied { Fresh, AlreadyThere, NameTaken, Mismatch }
+
+/// Copies `from` to `to` and proves the copy is identical. Never replaces an existing file.
+pub fn copy_exact(from: str, to: str) -> Copied needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fresh = !std.sys.Fs.exists(to)?
+    if fresh {
+        let dir = std.path.parent(to) catch { NotFound { .. } => "." }
+        std.sys.Fs.make_dir_all(dir)?
+        let _ = std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions { overwrite: .FailIfExists, mode: .Preserve })?
+    }
+    if !same_bytes(from, to)? { return if fresh { .Mismatch } else { .NameTaken } }
+    let when = std.sys.Fs.stat(from)?.modified
+    std.sys.Fs.set_times(to, .Omit, .At(when))?
+    if fresh { .Fresh } else { .AlreadyThere }
+}
+
+/// Moves a file without ever replacing another. Answers false when `to` is taken.
+pub fn move_new(from: str, to: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(to)? { return false }
+    let dir = std.path.parent(to) catch { NotFound { .. } => "." }
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.rename(from, to)?
+    true
+}

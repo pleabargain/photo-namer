@@ -1,0 +1,57 @@
+namespace photo_namer
+
+fn item(rel: str, size: u64) -> Item {
+    Item { rel: rel.clone(), size, modified: "", video: false, taken: "", town: "", town_km: "", same_as: "" }
+}
+
+test "photos and videos are recognised by extension" {
+    assert media_kind("A.JPG") is .Some(false)
+    assert media_kind("a.MOV") is .Some(true)
+    assert media_kind("book.epub") is .None
+    assert media_kind("Thumbs.db") is .None
+}
+
+test "the walk finds media and lists the rest" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("r/a/b")?
+        std.sys.write_text("r/a/b/1.jpg", "x")?
+        std.sys.write_text("r/a/book.pdf", "x")?
+        let f = walk("r")?
+        assert f.items.len() == 1
+        assert f.items[0].rel == "a/b/1.jpg"
+        assert f.skipped.len() == 1
+    }
+}
+
+test "duplicates keep the best described copy" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("r/misc")?
+        std.sys.Fs.make_dir_all("r/5apr98_Paris")?
+        std.sys.write_text("r/misc/1.jpg", "same")?
+        std.sys.write_text("r/5apr98_Paris/1.jpg", "same")?
+        std.sys.write_text("r/misc/2.jpg", "diff")?
+        let items: Vec<Item> = [item("misc/1.jpg", 4), item("5apr98_Paris/1.jpg", 4), item("misc/2.jpg", 4)]
+        std.sys.Fs.make_dir_all("w")?
+        let c = parse_config("source='r'\noutput='o'\nretired='t'\nwork='w'")?
+        assert mark_duplicates(c, mut items, parse_places("paris\tParis"), 2026)? == 1
+        for i in 0..items.len() { items[i].same_as = "" }
+        // The second time, the saved answers are used.
+        assert mark_duplicates(c, mut items, parse_places("paris\tParis"), 2026)? == 1
+        assert items[0].same_as == "5apr98_Paris/1.jpg"
+        assert items[1].same_as.is_empty()
+        assert items[2].same_as.is_empty()
+    }
+}
+
+test "place suggestions are never active" {
+    let geo = "Paris,R,S,FR,France,Z,F,2100000,48,2\nParis,R,S,US,United States,Z,F,24000,33,-95\n"
+    let text = suggest_places(geo, [item("5apr98_Paris/1.jpg", 1)])
+    assert text.contains("#paris\tParis\tFrance")
+    assert parse_places(text).len() == 0
+}
+
+test "labels are read from the model's answer" {
+    assert label_in(r#"{"message":{"content":"{\"label\":\"desert rocks\"}"}}"#) == "desert rocks"
+    assert label_in("oops") == ""
+    assert label_in(r#"{"message":{"content":"desert"}}"#) == ""
+}

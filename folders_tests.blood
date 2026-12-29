@@ -1,0 +1,28 @@
+namespace photo_namer
+
+test "folders are renamed at every level" {
+    let f = Folders.new()
+    assert f.rename("pictures/8Feb03/020905", 2026) == "pictures/2003-02-08/2002-09-05"
+    assert f.rename("pictures/8Feb03", 2026) == "pictures/2003-02-08"
+    assert f.rename("", 2026) == ""
+}
+
+test "two folders are never merged" {
+    let f = Folders.new()
+    assert f.rename("p/5apr98", 2026) == "p/1998-04-05"
+    assert f.rename("p/apr598", 2026) == "p/1998-04-05_apr598"
+    assert f.rename("p/5APR98", 2026) == "p/1998-04-05_5APR98"
+    assert f.rename("q/apr598", 2026) == "q/1998-04-05"
+}
+
+test "a name chosen by a person is kept" {
+    let f = Folders.new()
+    f.keep("p/5apr98", "p/Paris 1998")
+    assert f.rename("p/5apr98", 2026) == "p/Paris 1998"
+}
+
+test "unsafe folders are refused" {
+    for s in ["../x", "/x", "a//b", "a/", "C:/x", "a\\b", "a/..", "a "] { assert !safe_folder(s) }
+    assert safe_folder("pictures/2003-06-12_GrandCanyon")
+    assert safe_folder("")
+}

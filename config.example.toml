@@ -1,0 +1,28 @@
+# Copy this file to config.toml and edit it. In 'single quotes', Windows backslashes are fine.
+
+# Your photos. They are only read, until you run `retire --yes`.
+source = 'C:\Photos'
+# Where the renamed copies go. Dated folders get an ISO date in front.
+output = 'C:\Photos_renamed'
+# Where `retire --yes` moves originals that have a proven copy. Use the same disk as `source`.
+retired = 'C:\Photos_originals-to-delete'
+# Lists, previews and the journal. Use a fast local disk, not a synced folder.
+work = 'C:\photo-namer-work'
+
+# An Ollama model that can see pictures.
+model = "qwen3-vl:2b-instruct"
+ollama_url = "http://127.0.0.1:11434"
+# Photos are only sent to this computer unless this is true.
+allow_remote = false
+
+# Full paths, if these are not on your PATH.
+exiftool = "exiftool"
+ffmpeg = "ffmpeg"
+ffprobe = "ffprobe"
+
+# `apply` stops after this many gigabytes; run it again for the next batch.
+batch_gb = 5
+# `apply` also stops when this disk has less than min_free_gb left: "C:" on Windows, "/" elsewhere.
+# Leave it empty to skip the check.
+watch_disk = ""
+min_free_gb = 50

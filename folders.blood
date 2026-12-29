@@ -1,0 +1,51 @@
+namespace photo_namer
+
+/// The folder part of `a/b/c.jpg`: `a/b`, or `""` at the top.
+pub fn folder_of(rel: str) -> str {
+    let at = rel.rfind("/") catch { NotFound { .. } => return "" }
+    rel[0..at].clone()
+}
+
+/// New names for source folders. Two source folders never share one new folder.
+pub struct Folders { pub known: Map<str, str>, pub taken: Set<str> }
+
+pub fn Folders.new() -> Folders { Folders { known: Map.new<str, str>(), taken: Set.new<str>() } }
+
+/// Remembers a folder that already has a new name, perhaps chosen by a person.
+pub fn Folders.keep(mut f: Folders, old: str, new: str) {
+    if f.known.contains(old) { return }
+    f.known.insert(old.clone(), new.clone())
+    let _ = f.taken.insert(std.text.ascii_lower_str(new))
+}
+
+/// The new path of the source folder `old`, naming each folder above it first.
+pub fn Folders.rename(mut f: Folders, old: str, this_year: u64) -> str {
+    if old.is_empty() { return "" }
+    if f.known.lookup(old) is .Some(done) { return done.clone() }
+    let above = folder_of(old)
+    let leaf = if above.is_empty() { old.clone() } else { old[above.len() + 1..old.len()].clone() }
+    let parent = f.rename(above, this_year)
+    let base = if parent.is_empty() { "" } else { "$parent/" }
+    let short = iso_folder(leaf, this_year)
+    let new = "$base$short"
+    // `5apr98` and `apr598` are the same day, so the second keeps its old name as well.
+    if f.taken.contains(std.text.ascii_lower_str(new)) { new = "$base${short}_$leaf" }
+    let n: u64 = 2
+    while f.taken.contains(std.text.ascii_lower_str(new)) { new = "$base${short}_${leaf}_$n"; n += 1 }
+    f.known.insert(old.clone(), new.clone())
+    f.taken.insert(std.text.ascii_lower_str(new))
+    new
+}
+
+/// Whether a folder path (perhaps typed into review.csv) stays inside the output folder.
+pub fn safe_folder(path: str) -> bool {
+    if path.is_empty() { return true }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." || part.ends_with(" ") || part.ends_with(".") { return false }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if b < 32 || b == '\\' || b == ':' || b == '*' || b == '?' || b == '"' || b == '<' || b == '>' || b == '|' { return false }
+        }
+    }
+    true
+}

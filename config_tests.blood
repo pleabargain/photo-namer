@@ -1,0 +1,23 @@
+namespace photo_namer
+
+fn bad(text: str) -> bool { (try parse_config(text)).is_err() }
+
+test "a config is read" {
+    let c = parse_config("source='C:\\a\\'\noutput='C:/b'\nretired='C:/c'\nwork='C:/w'")?
+    assert c.source == "C:/a"
+    assert c.batch_gb == 5
+}
+
+test "overlapping folders are refused" {
+    assert bad("source='C:/a'\noutput='c:\\A\\new'\nretired='C:/c'\nwork='C:/w'")
+    assert bad("source='C:/a/b'\noutput='C:/a'\nretired='C:/c'\nwork='C:/w'")
+    assert bad("source='C:/a'\noutput='C:/b'\nretired='C:/c'")
+    assert !bad("source='C:/a'\noutput='C:/a_renamed'\nretired='C:/c'\nwork='C:/w'")
+}
+
+test "photos stay on this computer unless allowed" {
+    let base = "source='C:/a'\noutput='C:/b'\nretired='C:/c'\nwork='C:/w'\n"
+    assert bad("${base}ollama_url='http://example.com:11434'")
+    assert bad("${base}ollama_url='http://localhost.example.com'")
+    assert !bad("${base}ollama_url='http://example.com:11434'\nallow_remote=true")
+}

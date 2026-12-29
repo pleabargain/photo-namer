@@ -1,0 +1,357 @@
+namespace photo_namer
+
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+fn this_year() -> u64 needs { std.sys.Clock } { std.time.utc(std.sys.Clock.wall()).date.year.to_u64() }
+
+fn load_items(c: Config) -> Vec<Item> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Problem } {
+    let path = "${c.work}/scan.json"
+    if !std.sys.Fs.exists(path)? { fail Problem { message: "run `scan` first" } }
+    let text = std.sys.Fs.read_text(path)?
+    std.json.decode<Vec<Item>>(text) catch {
+        std.json.Bad { .. } => fail Problem { message: "scan.json is damaged; run `scan` again" }
+    }
+}
+
+fn load_places(c: Config) -> Vec<Place> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = "${c.work}/places.tsv"
+    if std.sys.Fs.exists(path)? { parse_places(std.sys.Fs.read_text(path)?) } else { [] }
+}
+
+fn load_rows(c: Config) -> Vec<Row> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Problem } {
+    let path = "${c.work}/review.csv"
+    if !std.sys.Fs.exists(path)? { fail Problem { message: "run `suggest` first" } }
+    read_rows(std.sys.Fs.read(path)?)?
+}
+
+/// Free space in whole gigabytes, or `.None` when it can't be read.
+fn free_gb(disk: str) -> Option<u64> needs { std.sys.Process } {
+    let windows = disk.len() == 2 && disk.ends_with(":")
+    let cmd = std.sys.command(if windows { "powershell" } else { "df" })
+    cmd.args = if windows {
+        ["-NoProfile", "-Command", "[IO.DriveInfo]::new('$disk').AvailableFreeSpace"]
+    } else { ["-Pk", disk.clone()] }
+    let out = try { std.sys.Process.run(cmd)? } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => return .None }
+    if windows { return .Some((std.num.parse_u64(out.stdout.trim()) ?? return .None) / 1000000000) }
+    let lines = out.stdout.trim().lines()
+    let cells = [x.clone() for x in lines[lines.len() - 1].split(" ") if !x.is_empty()]
+    if cells.len() < 4 { return .None }
+    .Some((std.num.parse_u64(cells[3]) ?? return .None) * 1024 / 1000000000)
+}
+
+/// Stops the run when the watched disk is getting full.
+pub fn check_space(c: Config) needs { std.sys.Process } fails { Problem } {
+    if c.watch_disk.is_empty() { return }
+    match free_gb(c.watch_disk) {
+        .Some(n) if n >= c.min_free_gb => {},
+        .Some(n) => fail Problem { message: "${c.watch_disk} has only $n GB free; config.toml asks for at least ${c.min_free_gb} GB" },
+        .None => fail Problem { message: "can't read the free space of ${c.watch_disk}" },
+    }
+}
+
+pub fn doctor(c: Config) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let bad: u64 = 0
+    for (name, program, flag) in [("ExifTool", c.exiftool.clone(), "-ver"), ("FFmpeg", c.ffmpeg.clone(), "-version"), ("FFprobe", c.ffprobe.clone(), "-version"), ("curl", "curl", "--version")] {
+        let ok = run(program, [flag.clone()], 30) is .Some(_)
+        say(if ok { "ok       $name" } else { "MISSING  $name ($program)" })
+        if !ok { bad += 1 }
+    }
+    let tags = run("curl", ["-sS", "--fail", "--max-time", "10", "${c.ollama_url}/api/tags"], 15) ?? ""
+    let has_model = tags.contains(std.json.encode(c.model))
+    say(if has_model { "ok       Ollama with ${c.model}" } else if tags.is_empty() { "MISSING  Ollama is not answering at ${c.ollama_url}" } else { "MISSING  model: run `ollama pull ${c.model}`" })
+    if !has_model { bad += 1 }
+    let source = std.sys.Fs.exists(c.source)?
+    say(if source { "ok       source folder" } else { "MISSING  source folder ${c.source}" })
+    if !source { bad += 1 }
+    if bad == 0 { 0 } else { 1 }
+}
+
+pub fn scan(c: Config) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Problem } {
+    std.sys.Fs.make_dir_all(c.work)?
+    let found = walk(c.source)?
+    let items = std.mem.take(mut found.items)
+    say("${items.len()} photos and videos; ${found.skipped.len()} other files left alone (listed in skipped.txt)")
+    std.sys.write_text("${c.work}/skipped.txt", std.text.join(found.skipped, "\n"))?
+    if items.len() == 0 { return 0 }
+    read_metadata(c, mut items)?
+    let places_file = "${c.work}/places.tsv"
+    let geo = run(c.exiftool, ["-charset", "utf8", "-listgeo"], 120) ?? ""
+    let suggested = suggest_places(geo, items)
+    if std.sys.Fs.exists(places_file)? {
+        std.sys.write_text("${c.work}/places-suggested.tsv", suggested)?
+        say("kept your places.tsv; new suggestions are in places-suggested.tsv")
+    } else {
+        std.sys.write_text(places_file, suggested)?
+        say("wrote places.tsv: check it before `suggest`")
+    }
+    let places = load_places(c)?
+    let twins = mark_duplicates(c, mut items, places, this_year())?
+    say("$twins files are exact duplicates of another")
+    std.sys.write_text("${c.work}/scan.json", std.json.encode(items))?
+    0
+}
+
+/// Works out the review line for one file. `label` is the model's description.
+pub fn propose(item: Item, label: str, places: [Place], new_folder: str, year: u64, mut taken: Set<str>) -> Row {
+    let camera = from_metadata(item.taken, year)
+    let clue = day_from_path(item.rel, year)
+    let flags: Vec<str> = []
+    let sure = camera is .Some(_)
+    // 1 January is what many cameras report when nobody has set their clock.
+    if camera is .Some(d) {
+        if d.month == 1 && d.day == 1 {
+            let agrees = if clue is .Some(f) { !far_apart(d, f) } else { false }
+            if !agrees {
+                sure = false
+                flags.push("the camera clock may not have been set (${d.iso()})")
+                if clue is .Some(_) { camera = .None }
+            }
+        }
+    }
+    let date = ""
+    let date_source = "none"
+    if camera is .Some(d) {
+        date = d.iso()
+        date_source = "camera"
+        if clue is .Some(f) { if far_apart(d, f) { flags.push("camera date differs from folder date ${f.iso()}") } }
+    } else if clue is .Some(d) {
+        date = d.iso()
+        date_source = "folder or file name"
+    }
+    let km = std.num.parse_f64(item.town_km) ?? 0.0
+    let has_town = !item.town.is_empty() && km <= 100.0
+    if !item.town.is_empty() && !has_town { flags.push("GPS is over 100 km from any town") }
+    let named = place_from_path(item.rel, places)
+    let place = if has_town { item.town.clone() } else { named.clone() }
+    if label.is_empty() { flags.push("no description") }
+    let split = nearest_first(item.rel)
+    let name = split[0].clone()
+    let parts = Parts { date, date_sure: sure, place: place.clone(), place_sure: has_town, description: label.clone(), old_words: old_words(name, place) }
+    Row {
+        file: item.rel.clone()
+        new_folder: new_folder.clone()
+        new_name: unique_name(mut taken, new_folder, stem(parts), extension(name))
+        date_source
+        place_source: if has_town { "GPS" } else if place.is_empty() { "none" } else { "folder or file name" }
+        description: label.clone()
+        same_as: ""
+        flags: std.text.join(flags, "; ")
+        modified: item.modified.clone()
+    }
+}
+
+/// Lists what each folder will be called, without opening any photo.
+pub fn folders(c: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all(c.work)?
+    let names = Folders.new()
+    let year = this_year()
+    let out = std.bytes.Bytes.new()
+    out.push_str("folder,new_folder\n")
+    let opts = csv.Options.rfc4180()
+    let seen = Set.new<str>()
+    let changed: u64 = 0
+    for item in walk(c.source)?.items {
+        let old = folder_of(item.rel)
+        if old.is_empty() || !seen.insert(old.clone()) { continue }
+        let new = names.rename(old, year)
+        if new != old { changed += 1 }
+        csv.write_field(mut out, std.bytes.of_str(old), opts)
+        out.push_byte(',')
+        csv.write_field(mut out, std.bytes.of_str(new), opts)
+        out.push_byte('\n')
+    }
+    std.sys.write_text("${c.work}/folders.csv", out.to_str()?)?
+    say("${seen.len()} folders hold photos or videos; $changed get a new path. See folders.csv")
+    0
+}
+
+fn keep_row(live: str, mut rows: Vec<Row>, move r: Row) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let line = std.bytes.Bytes.new()
+    push_row(mut line, r)
+    append(live, line.to_str()?)?
+    rows.push(r)
+}
+
+pub fn suggest(c: Config) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Problem } {
+    let items = load_items(c)?
+    let places = load_places(c)?
+    let captions = read_captions("${c.work}/captions.jsonl")?
+    let path = "${c.work}/review.csv"
+    let old = Map.new<str, u64>()
+    let old_rows = if std.sys.Fs.exists(path)? { load_rows(c)? } else { [] }
+    let taken = Set.new<str>()
+    let names = Folders.new()
+    for i in 0..old_rows.len() {
+        let r = old_rows[i].clone()
+        old.insert(r.file.clone(), i)
+        if !r.new_name.is_empty() {
+            taken.insert(std.text.ascii_lower_str("${r.new_folder}/${r.new_name}"))
+            names.keep(folder_of(r.file), r.new_folder)
+        }
+    }
+    if old_rows.len() > 0 { say("review.csv already exists: its ${old_rows.len()} lines are kept and only new files are added") }
+    let rows: Vec<Row> = []
+    let year = this_year()
+    let began = std.sys.Clock.now()
+    let asked: u64 = 0
+    let blanks: u64 = 0
+    // Each line is also saved at once, so another program can follow along. Started afresh every time.
+    let live = "${c.work}/review-live.csv"
+    std.sys.write_text(live, write_rows([])?)?
+    for item in items {
+        if old.lookup(item.rel) is .Some(i) { keep_row(live, mut rows, old_rows[i].clone())?; continue }
+        if !item.same_as.is_empty() {
+            keep_row(live, mut rows, Row { file: item.rel.clone(), new_folder: "", new_name: "", date_source: "", place_source: "", description: "", same_as: item.same_as.clone(), flags: "", modified: item.modified.clone() })?
+            continue
+        }
+        let key = "${c.model}|${item.size}|${item.modified}|${item.rel}"
+        let label = captions.lookup(key) ?? ""
+        if label.is_empty() {
+            if asked % 50 == 0 { check_space(c)? }
+            label = describe(c, item)?
+            asked += 1
+            blanks = if label.is_empty() { blanks + 1 } else { 0 }
+            if blanks == 15 { fail Problem { message: "15 files in a row got no description; check Ollama with `doctor`, then run `suggest` again to carry on" } }
+            if !label.is_empty() { save_caption("${c.work}/captions.jsonl", Caption { key, text: label.clone() })? }
+            if asked % 25 == 0 { say("  described $asked files, ${(std.sys.Clock.now() - began) / 1000000000} s") }
+        }
+        keep_row(live, mut rows, propose(item, label, places, names.rename(folder_of(item.rel), year), year, mut taken))?
+    }
+    std.sys.write_text(path, write_rows(rows)?)?
+    say("described $asked files in ${(std.sys.Clock.now() - began) / 1000000000} s")
+    say("wrote $path: check the new_name column, then run `apply`")
+    0
+}
+
+/// Checks every planned name before anything is copied.
+pub fn check_rows(rows: [Row]) fails { Problem } {
+    let taken = Set.new<str>()
+    for r in rows {
+        if r.file.starts_with("/") || r.file.contains("\\") || (r.file.len() > 1 && r.file.byte(1) == ':') || nearest_first(r.file).contains("..") {
+            fail Problem { message: "review.csv has a path outside the source folder: ${r.file}" }
+        }
+        if !r.same_as.is_empty() { continue }
+        if !safe_folder(r.new_folder) { fail Problem { message: "this new folder can't be used: \"${r.new_folder}\" for ${r.file}" } }
+        if !safe_name(r.new_name) { fail Problem { message: "this new name can't be used: \"${r.new_name}\" for ${r.file}" } }
+        if extension(r.new_name) != extension(r.file) { fail Problem { message: "the new name must keep the extension of ${r.file}" } }
+        if !taken.insert(std.text.ascii_lower_str("${r.new_folder}/${r.new_name}")) {
+            fail Problem { message: "two files in one folder would both be named ${r.new_name}" }
+        }
+    }
+}
+
+fn target_of(c: Config, r: Row) -> str {
+    if r.new_folder.is_empty() { "${c.output}/${r.new_name}" } else { "${c.output}/${r.new_folder}/${r.new_name}" }
+}
+
+pub fn apply(c: Config) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Problem } {
+    let rows = load_rows(c)?
+    check_rows(rows)?
+    let journal = "${c.work}/journal.jsonl"
+    let limit = c.batch_gb * 1000000000
+    let copied: u64 = 0
+    let bytes: u64 = 0
+    let already: u64 = 0
+    let failed: u64 = 0
+    let since_check: u64 = 0
+    check_space(c)?
+    for r in rows {
+        if !r.same_as.is_empty() { continue }
+        let from = "${c.source}/${r.file}"
+        let to = target_of(c, r)
+        if bytes >= limit {
+            say("stopped after a batch of ${c.batch_gb} GB: run `apply` again for the next one")
+            break
+        }
+        if since_check > 1000000000 { check_space(c)?; since_check = 0 }
+        let size = std.sys.Fs.stat(from)?.len
+        if !std.sys.Fs.exists(to)? { record(journal, Entry { op: "copy", state: "start", from: from.clone(), to: to.clone() })? }
+        match copy_exact(from, to)? {
+            .Fresh => {
+                record(journal, Entry { op: "copy", state: "done", from, to })?
+                copied += 1
+                bytes += size
+                since_check += size
+            },
+            .AlreadyThere => already += 1,
+            .NameTaken => { failed += 1; say("NOT COPIED: a different file already has the name $to") },
+            .Mismatch => { failed += 1; say("BAD COPY: $to differs from $from") },
+        }
+    }
+    say("copied $copied files, $already were already there, $failed failed")
+    if failed == 0 { 0 } else { 1 }
+}
+
+/// Whether the renamed copy of each file is present and identical.
+fn copy_problem(from: str, to: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(from)? { return "original not in the source folder" }
+    if !std.sys.Fs.exists(to)? { return "no copy yet" }
+    if same_bytes(from, to)? { "" } else { "COPY DIFFERS" }
+}
+
+fn targets(c: Config, rows: [Row]) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for r in rows { if r.same_as.is_empty() { out.insert(r.file.clone(), target_of(c, r)) } }
+    out
+}
+
+pub fn verify(c: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Problem } {
+    let rows = load_rows(c)?
+    check_rows(rows)?
+    let to = targets(c, rows)
+    let good: u64 = 0
+    let bad: u64 = 0
+    for r in rows {
+        let key = if r.same_as.is_empty() { r.file.clone() } else { r.same_as.clone() }
+        let why = copy_problem("${c.source}/${r.file}", to.lookup(key) ?? "")?
+        if why.is_empty() { good += 1 } else { bad += 1; say("$why: ${r.file}") }
+    }
+    say("$good originals have an identical renamed copy, $bad do not")
+    if bad == 0 { 0 } else { 1 }
+}
+
+/// Moves originals with a proven copy to the `retired` folder. Nothing is deleted.
+pub fn retire(c: Config, yes: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Problem } {
+    let rows = load_rows(c)?
+    check_rows(rows)?
+    let to = targets(c, rows)
+    let journal = "${c.work}/journal.jsonl"
+    let moved: u64 = 0
+    let kept: u64 = 0
+    for r in rows {
+        let from = "${c.source}/${r.file}"
+        let key = if r.same_as.is_empty() { r.file.clone() } else { r.same_as.clone() }
+        let why = copy_problem(from, to.lookup(key) ?? "")?
+        if !why.is_empty() { kept += 1; say("left in place ($why): ${r.file}"); continue }
+        if yes {
+            let away = "${c.retired}/${r.file}"
+            record(journal, Entry { op: "retire", state: "start", from: from.clone(), to: away.clone() })?
+            if !move_new(from, away)? { kept += 1; say("left in place (name taken in the retired folder): ${r.file}"); continue }
+            record(journal, Entry { op: "retire", state: "done", from, to: away })?
+        }
+        moved += 1
+    }
+    say(if yes { "moved $moved originals to ${c.retired}; $kept left in place" } else { "$moved originals can be moved, $kept can't. Nothing was changed; add --yes to move them" })
+    if kept == 0 { 0 } else { 1 }
+}
+
+/// Puts retired originals back where they were.
+pub fn undo(c: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let journal = "${c.work}/journal.jsonl"
+    let entries = read_journal(journal)?
+    let back: u64 = 0
+    let stuck: u64 = 0
+    let seen = Set.new<str>()
+    for e in entries {
+        // The disk decides what is left to do, so an interrupted `retire` is undone too.
+        if e.op != "retire" || !seen.insert(e.from.clone()) || !std.sys.Fs.exists(e.to)? { continue }
+        if !is_inside(e.to, c.retired) || !is_inside(e.from, c.source) { continue }
+        record(journal, Entry { op: "undo", state: "start", from: e.to.clone(), to: e.from.clone() })?
+        if move_new(e.to, e.from)? {
+            record(journal, Entry { op: "undo", state: "done", from: e.to.clone(), to: e.from.clone() })?
+            back += 1
+        } else { stuck += 1; say("not moved back, the place is taken: ${e.from}") }
+    }
+    say("moved $back originals back, $stuck could not be")
+    if stuck == 0 { 0 } else { 1 }
+}

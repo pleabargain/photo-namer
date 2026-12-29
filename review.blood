@@ -1,0 +1,74 @@
+namespace photo_namer
+
+/// One line of review.csv.
+pub struct Row {
+    pub file: str
+    pub new_folder: str
+    pub new_name: str
+    pub date_source: str
+    pub place_source: str
+    pub description: str
+    pub same_as: str
+    pub flags: str
+    pub modified: str
+}
+
+const HEADER: str = "file,new_folder,new_name,date_source,place_source,description,same_as,flags,file_modified\n"
+
+pub fn write_rows(rows: [Row]) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    // The byte-order mark makes Excel read accents correctly.
+    out.push_byte(0xEF)
+    out.push_byte(0xBB)
+    out.push_byte(0xBF)
+    out.push_str(HEADER)
+    for r in rows { push_row(mut out, r) }
+    out.to_str()?
+}
+
+/// Adds one review.csv line to `out`.
+pub fn push_row(mut out: std.bytes.Bytes, r: Row) {
+    let opts = csv.Options.rfc4180()
+    let cells = [r.file.clone(), r.new_folder.clone(), r.new_name.clone(), r.date_source.clone(), r.place_source.clone(),
+        r.description.clone(), r.same_as.clone(), r.flags.clone(), r.modified.clone()]
+    for i in 0..cells.len() {
+        if i > 0 { out.push_byte(',') }
+        csv.write_field(mut out, std.bytes.of_str(cells[i]), opts)
+    }
+    out.push_byte('\n')
+}
+
+pub fn read_rows(data: [u8]) -> Vec<Row> fails { Problem, std.Malformed } {
+    let rows: Vec<Row> = []
+    let opts = csv.Options.rfc4180()
+    let cur = csv.Cursor.new(csv.bom_len(data), 1)
+    let rec = csv.OwnedRecord.new()
+    let first = true
+    while true {
+        let got = cur.next_record(data, opts, mut rec) catch {
+            e => fail Problem { message: "review.csv can't be read; was it saved as something other than CSV?" }
+        }
+        let .Some(row) = got else { break }
+        if row.fields == 0 { continue }
+        if first {
+            first = false
+            if std.text.from_utf8_slice(rec.field(0))? != "file" || row.fields < 9 {
+                fail Problem { message: "review.csv has lost its header line or uses a separator other than a comma, or comes from an older version" }
+            }
+            continue
+        }
+        if row.fields < 9 { fail Problem { message: "review.csv line ${row.line} has too few columns" } }
+        rows.push(Row {
+            file: std.text.from_utf8_slice(rec.field(0))?
+            new_folder: std.text.from_utf8_slice(rec.field(1))?
+            new_name: std.text.from_utf8_slice(rec.field(2))?
+            date_source: std.text.from_utf8_slice(rec.field(3))?
+            place_source: std.text.from_utf8_slice(rec.field(4))?
+            description: std.text.from_utf8_slice(rec.field(5))?
+            same_as: std.text.from_utf8_slice(rec.field(6))?
+            flags: std.text.from_utf8_slice(rec.field(7))?
+            modified: std.text.from_utf8_slice(rec.field(8))?
+        })
+    }
+    rows
+}

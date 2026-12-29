@@ -1,0 +1,86 @@
+namespace photo_namer
+
+/// Settings from config.toml.
+pub struct Config {
+    pub source: str
+    pub output: str
+    pub retired: str
+    pub work: str
+    pub model: str
+    pub ollama_url: str
+    pub allow_remote: bool
+    pub exiftool: str
+    pub ffmpeg: str
+    pub ffprobe: str
+    pub watch_disk: str
+    pub min_free_gb: u64
+    pub batch_gb: u64
+}
+
+pub struct Problem { pub message: str }
+
+/// Forward slashes and no slash at the end, so paths compare and join the same way everywhere.
+pub fn tidy(path: str) -> str {
+    let p = path.trim().replace("\\", "/")
+    let end = p.len()
+    while end > 1 && p.byte(end - 1) == '/' { end -= 1 }
+    p[0..end].clone()
+}
+
+/// Whether `inner` is `outer` or inside it, ignoring case.
+pub fn is_inside(inner: str, outer: str) -> bool {
+    let a = std.text.ascii_lower_str(tidy(inner))
+    let b = std.text.ascii_lower_str(tidy(outer))
+    a == b || a.starts_with("$b/")
+}
+
+fn is_local(url: str) -> bool {
+    for host in ["http://localhost", "http://127.0.0.1", "http://[::1]"] {
+        if url == host || url.starts_with("$host:") || url.starts_with("$host/") { return true }
+    }
+    false
+}
+
+fn text_or(doc: toml.Value, key: str, fallback: str) -> str { doc.get_str(key) ?? fallback }
+
+fn count_or(doc: toml.Value, key: str, fallback: u64) -> u64 {
+    match doc.get_int(key) { .Some(n) if n >= 0 => n.to_u64(), _ => fallback }
+}
+
+pub fn parse_config(text: str) -> Config fails { Problem } {
+    let doc = toml.parse(text) catch {
+        toml.Error { line, msg, .. } => fail Problem { message: "config.toml line $line: $msg" }
+    }
+    let c = Config {
+        source: tidy(text_or(doc, "source", ""))
+        output: tidy(text_or(doc, "output", ""))
+        retired: tidy(text_or(doc, "retired", ""))
+        work: tidy(text_or(doc, "work", ""))
+        model: text_or(doc, "model", "qwen3-vl:2b-instruct")
+        ollama_url: tidy(text_or(doc, "ollama_url", "http://127.0.0.1:11434"))
+        allow_remote: doc.get_bool("allow_remote") ?? false
+        exiftool: text_or(doc, "exiftool", "exiftool")
+        ffmpeg: text_or(doc, "ffmpeg", "ffmpeg")
+        ffprobe: text_or(doc, "ffprobe", "ffprobe")
+        watch_disk: text_or(doc, "watch_disk", "")
+        min_free_gb: count_or(doc, "min_free_gb", 50)
+        batch_gb: count_or(doc, "batch_gb", 5)
+    }
+    for (name, path) in [("source", c.source.clone()), ("output", c.output.clone()), ("retired", c.retired.clone()), ("work", c.work.clone())] {
+        if path.is_empty() { fail Problem { message: "config.toml needs `$name`" } }
+    }
+    for (a, x, b, y) in [
+        ("output", c.output.clone(), "source", c.source.clone()),
+        ("retired", c.retired.clone(), "source", c.source.clone()),
+        ("work", c.work.clone(), "source", c.source.clone()),
+        ("retired", c.retired.clone(), "output", c.output.clone()),
+    ] {
+        if is_inside(x, y) || is_inside(y, x) {
+            fail Problem { message: "`$a` and `$b` must be separate folders, not one inside the other" }
+        }
+    }
+    if !c.allow_remote && !is_local(c.ollama_url) {
+        fail Problem { message: "ollama_url is not on this computer, so photos would be sent over the network. Set allow_remote = true if you want that." }
+    }
+    c
+}

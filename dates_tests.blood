@@ -1,0 +1,62 @@
+namespace photo_namer
+
+fn named(s: str) -> str {
+    match from_name(s, 2026) { .Some(d) => d.iso(), .None => "-" }
+}
+
+test "dates in folder names" {
+    assert named("12Jun3_GrandCanyon") == "2003-06-12"
+    assert named("5apr98_Paris") == "1998-04-05"
+    assert named("31Dec02_fireworks") == "2002-12-31"
+    assert named("garden party Rome 2014-08-16") == "2014-08-16"
+    assert named("020917") == "2002-09-17"
+    assert named("14AMAY01") == "2001-05-14"
+    assert named("19anov6NY_Parade") == "2006-11-19"
+    assert named("3APRIL01_Paris") == "2001-04-03"
+    assert named("4MARS02") == "2002-03-04"
+    assert named("apr598") == "1998-04-05"
+    assert named("apr1897") == "1997-04-18"
+    assert named("castlemay2198") == "1998-05-21"
+    assert named("17MAR1997") == "1997-03-17"
+    assert named("NY_August05") == "2005-08"
+    assert named("JAN2901") == "2001-01-29"
+}
+
+test "dates in file names" {
+    assert named("Lake 19july6 7-19-2006 10-20-30 AM.jpg") == "2006-07-19"
+    assert named("IMG_20180502_101112.jpg") == "2018-05-02"
+    assert named("scan 03-04-2005") == "2005"
+}
+
+test "names without a date stay undated" {
+    for s in ["AUG6", "SEP15", "DSC00016.JPG", "psn00012.jpg", "Garden_00", "BUS31K47", "100SANYO", "CD_10", "31Feb01", "garden_party_15Nov612.jpeg", ""] {
+        assert named(s) == "-"
+    }
+}
+
+test "camera dates" {
+    assert from_metadata("2001:12:14 10:00:00", 2026) is .Some(_)
+    assert from_metadata("0000:00:00 00:00:00", 2026) is .None
+    assert from_metadata("1904:01:01 00:00:00", 2026) is .None
+    assert from_metadata("2099:01:01 00:00:00", 2026) is .None
+    assert from_metadata("", 2026) is .None
+}
+
+test "dates that disagree" {
+    assert far_apart(Day { year: 2001, month: 12, day: 31 }, Day { year: 2002, month: 3, day: 23 })
+    assert !far_apart(Day { year: 2001, month: 12, day: 31 }, Day { year: 2002, month: 1, day: 2 })
+    assert far_apart(Day { year: 2004, month: 10 }, Day { year: 2001, month: 1 })
+    assert !far_apart(Day { year: 2004, month: 12 }, Day { year: 2005, month: 2 })
+    assert !far_apart(Day { year: 2004 }, Day { year: 2005, month: 2 })
+}
+
+test "folders are renamed to sort by date" {
+    for (old, new) in [
+        ("12Jun3_GrandCanyon", "2003-06-12_GrandCanyon"), ("9Nov5Chicago", "2005-11-09_Chicago"), ("5apr98_Paris", "1998-04-05_Paris"),
+        ("garden party Rome 2014-08-16", "2014-08-16_garden party Rome"), ("020917", "2002-09-17"), ("13JUN01", "2001-06-13"),
+        ("14AMAY01", "2001-05-14_A"), ("14DMAY01", "2001-05-14_D"), ("11APRL01_Paris", "2001-04-11_Paris"), ("6AVRIL01", "2001-04-06"),
+        ("3CAPRL01", "2001-04-03_C"), ("24Deca98_XMAS1", "1998-12-24_a_XMAS1"), ("30may2006", "2006-05-30"), ("30FEB98", "30FEB98"), ("NY_August05", "2005-08_NY"), ("castlemay2198", "1998-05-21_castle"),
+        ("18JUL01_city_museum", "2001-07-18_city_museum"), ("trip 03-04-2005", "2005_trip 03-04-2005"),
+        ("2001-12-14_Kyiv", "2001-12-14_Kyiv"), ("LONDON", "LONDON"), ("AUG6", "AUG6"), ("100SANYO", "100SANYO"),
+    ] { assert iso_folder(old, 2026) == new }
+}

@@ -1,0 +1,23 @@
+namespace photo_namer
+
+test "words in names" {
+    assert words_of("12Jun3_GrandCanyon") == " jun grand canyon "
+    assert words_of("LONDON") == " london "
+    assert words_of("london1997") == " london "
+    assert words_of("") == " "
+}
+
+test "places from folders" {
+    let places = parse_places("grand canyon\tGrand Canyon\n#party\tParty\nparis\tParis\nchicago\tChicago\n\nbroken line\n")
+    assert places.len() == 3
+    assert place_from_path("pictures/12Jun3_GrandCanyon/a.jpg", places) == "Grand Canyon"
+    assert place_from_path("paris/9Nov5Chicago/a.jpg", places) == "Chicago"
+    assert place_from_path("pictures/14June3_Party/a.jpg", places) == ""
+    assert place_from_path("family/parisianna.jpg", places) == ""
+}
+
+test "the nearest dated folder wins" {
+    let d = day_from_path("CD 2005-01-01/5apr98_Paris/psn00001.jpg", 2026)
+    assert d is .Some(_)
+    if d is .Some(x) { assert x.iso() == "1998-04-05" }
+}

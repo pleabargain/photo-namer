@@ -1,0 +1,154 @@
+namespace photo_namer
+
+/// The plain letters for an accented Latin letter, or `""` when there are none.
+fn plain(c: u32) -> str {
+    if c >= 0xC0 && c <= 0xC5 { return "A" }
+    if c == 0xC7 { return "C" }
+    if c >= 0xC8 && c <= 0xCB { return "E" }
+    if c >= 0xCC && c <= 0xCF { return "I" }
+    if c == 0xD1 { return "N" }
+    if (c >= 0xD2 && c <= 0xD6) || c == 0xD8 { return "O" }
+    if c >= 0xD9 && c <= 0xDC { return "U" }
+    if c == 0xDF { return "ss" }
+    if c >= 0xE0 && c <= 0xE5 { return "a" }
+    if c == 0xE7 { return "c" }
+    if c >= 0xE8 && c <= 0xEB { return "e" }
+    if c >= 0xEC && c <= 0xEF { return "i" }
+    if c == 0xF1 { return "n" }
+    if (c >= 0xF2 && c <= 0xF6) || c == 0xF8 { return "o" }
+    if c >= 0xF9 && c <= 0xFC { return "u" }
+    if c == 0x100 || c == 0x102 { return "A" }
+    if c == 0x101 || c == 0x103 || c == 0x105 { return "a" }
+    if c == 0x107 || c == 0x10D { return "c" }
+    if c == 0x10C { return "C" }
+    if c == 0x113 || c == 0x117 || c == 0x119 || c == 0x11B { return "e" }
+    if c == 0x130 { return "I" }
+    if c == 0x12B || c == 0x131 { return "i" }
+    if c == 0x141 { return "L" }
+    if c == 0x142 { return "l" }
+    if c == 0x144 || c == 0x148 { return "n" }
+    if c == 0x14D || c == 0x151 { return "o" }
+    if c == 0x15A || c == 0x15E || c == 0x160 { return "S" }
+    if c == 0x15B || c == 0x15F || c == 0x161 { return "s" }
+    if c == 0x16B || c == 0x16F { return "u" }
+    if c == 0x17B || c == 0x17D { return "Z" }
+    if c == 0x17A || c == 0x17C || c == 0x17E { return "z" }
+    ""
+}
+
+fn is_word_byte(b: u8) -> bool { is_digit(b) || is_lower(b) || (b >= 'A' && b <= 'Z') }
+
+/// Letters, digits and single hyphens only, safe in a file name on every system.
+pub fn slug(text: str, max_words: u64) -> str {
+    let out = ""
+    let words: u64 = 0
+    let in_word = false
+    for c in text.chars() {
+        let piece = if c < 128 {
+            if is_word_byte(c.to_u8()) { std.text.from_scalar(c) } else { "" }
+        } else { plain(c) }
+        // An apostrophe joins: `People's` becomes `Peoples`.
+        if c == 0x27 || c == 0x2019 { continue }
+        if piece.is_empty() { in_word = false; continue }
+        if !in_word {
+            if words == max_words { break }
+            if words > 0 { out.push("-") }
+            words += 1
+            in_word = true
+        }
+        out.push(piece)
+    }
+    out
+}
+
+/// Up to four words. A longer label loses its small words first, so it is not cut mid-phrase.
+pub fn short_label(text: str) -> str {
+    let all = slug(text, 100).split("-")
+    let small: Vec<str> = ["a", "an", "the", "of", "in", "on", "at", "by", "with", "and", "to", "from", "for", "near", "is", "are"]
+    let kept: Vec<str> = []
+    for w in all {
+        let word = std.text.ascii_lower_str(w)
+        if kept.len() < 4 && (all.len() <= 4 || !small.contains(word)) { kept.push(word) }
+    }
+    std.text.join(kept, "-")
+}
+
+/// The parts of a new file name. An approximate part gets a `~`.
+pub struct Parts {
+    pub date: str
+    pub date_sure: bool
+    pub place: str
+    pub place_sure: bool
+    pub description: str
+    pub old_words: str
+}
+
+/// The real words of an old file name, such as `garden-party` in `garden_party_15Nov612.jpeg`.
+/// Camera prefixes, months, numbers and words already in `place` are dropped.
+pub fn old_words(name: str, place: str) -> str {
+    let dot = name.rfind(".") catch { NotFound { .. } => name.len() }
+    let base = name[0..dot].clone()
+    let noise: Vec<str> = ["psn", "dsc", "dscn", "dscf", "img", "image", "mov", "movie", "mvc", "vid", "video", "sany", "pict", "pic", "photo",
+        "cimg", "imgp", "wp", "pxl", "screenshot", "tn", "copy", "scan", "untitled", "jpg", "jpeg", "gif", "bmp", "png", "am", "pm", "th", "st", "nd", "rd"]
+    let used = words_of(place)
+    let kept: Vec<str> = []
+    for w in words_of(base).trim().split(" ") {
+        let word = w.clone()
+        // Camera numbers glued to a word: `7museumpsn00012` holds `museum`.
+        for tail in ["psn", "dscn", "dsc"] {
+            if word.len() > tail.len() && word.ends_with(tail) { word = word[0..word.len() - tail.len()].clone() }
+        }
+        let is_month = false
+        for (month, _) in month_names() { if word == month { is_month = true } }
+        let place_code = word.len() == 2 && !place.is_empty()
+            && word != "of" && word != "in" && word != "on" && word != "at" && word != "et" && word != "de" && word != "le" && word != "la"
+        if word.len() < 2 || is_month || place_code || noise.contains(word) || used.contains(" $word ") { continue }
+        if kept.len() < 5 { kept.push(word) }
+    }
+    slug(std.text.join(kept, " "), 5)
+}
+
+pub fn stem(p: Parts) -> str {
+    let date = if p.date.is_empty() { "undated" } else if p.date_sure { p.date.clone() } else { "${p.date}~" }
+    let place_slug = slug(p.place, 6)
+    let place = if place_slug.is_empty() { "unknown-place" } else if p.place_sure { place_slug } else { "$place_slug~" }
+    let what = short_label(p.description)
+    let last = if what.is_empty() { "undescribed" } else { what }
+    if p.old_words.is_empty() { "${date}_${place}_$last" } else { "${date}_${place}_${last}_${p.old_words}" }
+}
+
+/// `.jpg` for `DSC1.JPG`; `""` when there is no extension.
+pub fn extension(name: str) -> str {
+    let dot = name.rfind(".") catch { NotFound { .. } => return "" }
+    std.text.ascii_lower_str(name[dot..name.len()].clone())
+}
+
+/// Finds a free name in `dir`, adding `_002` and so on. Names differing only in case clash.
+pub fn unique_name(mut taken: Set<str>, dir: str, base: str, ext: str) -> str {
+    let n: u64 = 1
+    while true {
+        let number = if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" }
+        let name = if n == 1 { "$base$ext" } else { "${base}_$number$ext" }
+        if taken.insert(std.text.ascii_lower_str("$dir/$name")) { return name }
+        n += 1
+    }
+    ""
+}
+
+/// Whether a name (perhaps typed by a person into review.csv) is safe to create.
+pub fn safe_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 200 || name.starts_with(".") { return false }
+    if name.ends_with(".") || name.ends_with(" ") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32 || b == '/' || b == '\\' || b == ':' || b == '*' || b == '?' || b == '"' || b == '<' || b == '>' || b == '|' {
+            return false
+        }
+    }
+    let lower = std.text.ascii_lower_str(name)
+    let dot = lower.find(".") catch { NotFound { .. } => lower.len() }
+    let first = lower[0..dot].clone()
+    let reserved: Vec<str> = ["con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+        "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"]
+    !reserved.contains(first)
+}

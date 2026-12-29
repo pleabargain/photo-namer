@@ -1,0 +1,61 @@
+// photo-namer copies photos and videos to new names made of the date, the place and a short description.
+// ExifTool reads dates and places, FFmpeg makes previews and a local Ollama model describes them.
+// The originals are only read, until a person runs `retire --yes`; nothing is ever deleted.
+namespace photo_namer
+
+const USAGE: str = """
+photo-namer: gives photos and videos names like 2001-12-14_Kyiv_grass-land.jpg
+
+usage: photo-namer COMMAND [CONFIG]      (CONFIG is config.toml unless given)
+
+  doctor    check that the needed programs are installed
+  scan      read dates, places and duplicates; the photos are only read
+  folders   preview the new folder names
+  suggest   describe each file and write review.csv
+  apply     copy files to the output folder under their new names
+  verify    compare every copy with its original, byte for byte
+  retire    list originals that have a proven copy; --yes moves them aside
+  undo      move retired originals back
+
+There is no delete command.
+"""
+
+fn dispatch(command: str, config_path: str, yes: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Problem } {
+    if !std.sys.Fs.exists(config_path)? { fail Problem { message: "no $config_path here; copy config.example.toml and edit it" } }
+    let c = parse_config(std.sys.Fs.read_text(config_path)?)?
+    match command {
+        "doctor" => doctor(c)?,
+        "scan" => scan(c)?,
+        "folders" => folders(c)?,
+        "suggest" => suggest(c)?,
+        "apply" => apply(c)?,
+        "verify" => verify(c)?,
+        "retire" => retire(c, yes)?,
+        "undo" => undo(c)?,
+        _ => fail Problem { message: "unknown command: $command" },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let command = ""
+        let config_path = "config.toml"
+        let yes = false
+        let extra = false
+        for a in std.os.args() {
+            if a == "--yes" { yes = true }
+            else if a.starts_with("-") { extra = true }
+            else if command.is_empty() { command = a.clone() }
+            else { config_path = a.clone() }
+        }
+        if command.is_empty() || extra || (yes && command != "retire") {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        try { dispatch(command, config_path, yes)? } catch {
+            Problem { message } => { std.sys.Stdio.eprintln("photo-namer: $message"); 1 },
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("photo-namer: can't use the file or program $path"); 1 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("photo-namer: a file is not valid UTF-8 text"); 1 },
+        }
+    }
+}

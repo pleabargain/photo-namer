@@ -1,0 +1,37 @@
+namespace photo_namer
+
+test "copies are exact and never replace a file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("photo-namer")?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a é.bin")?
+        let b = t.join("new/b.bin")?
+        let other = t.join("other.bin")?
+        std.sys.write_text(a, "hello")?
+        std.sys.write_text(other, "hellO")?
+        assert copy_exact(a, b)? is .Fresh
+        assert same_bytes(a, b)?
+        assert std.sys.Fs.stat(a)?.modified == std.sys.Fs.stat(b)?.modified
+        assert copy_exact(a, b)? is .AlreadyThere
+        assert copy_exact(a, other)? is .NameTaken
+        assert std.sys.Fs.read_text(other)? == "hellO"
+        assert !move_new(a, other)?
+        assert std.sys.Fs.exists(a)?
+        assert !same_bytes(a, other)?
+    }
+}
+
+test "large files are compared to the last byte" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("photo-namer")?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a")?
+        let b = t.join("b")?
+        let data = Vec.filled<u8>(2500000, 7)
+        std.sys.Fs.write(a, data)?
+        data[2499999] = 8
+        std.sys.Fs.write(b, data)?
+        assert !same_bytes(a, b)?
+        assert same_bytes(a, a)?
+    }
+}
